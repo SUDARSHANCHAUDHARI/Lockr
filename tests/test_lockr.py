@@ -575,6 +575,17 @@ class ContinuationTests(unittest.TestCase):
         new = lockr.parse_requirements("requests==2.27.0 \\\n    --hash=sha256:evil\n")
         self.assertEqual(len(lockr.diff_locks(old, new)["source_changed"]), 1)
 
+    def test_comment_with_trailing_backslash_does_not_hide_next_line(self):
+        for text in ("# x \\\nevil==1.0\n", "  # x \\\nevil==1.0\n", "flask==1.0  # note \\\nevil==1.0\n"):
+            self.assertIn("evil", lockr.parse_requirements(text), text)
+
+    def test_real_continuation_still_joins(self):
+        pkgs = lockr.parse_requirements("a==1.0 \\\n    --hash=sha256:x \\\n    --hash=sha256:y\nb==2.0\n")
+        self.assertEqual(sorted(pkgs), ["a", "b"])
+
+    def test_trailing_backslash_at_end_of_file(self):
+        self.assertIn("a", lockr.parse_requirements("a==1.0 \\"))
+
     def test_json_extension_is_npm(self):
         self.assertEqual(lockr.detect_format("lock.json", "[1]"), "npm")
 

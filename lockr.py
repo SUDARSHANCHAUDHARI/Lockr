@@ -182,12 +182,30 @@ _OPTION = re.compile(r"^(--?[A-Za-z][\w-]*)(?:[=\s]+(.*))?$")
 _URL_LINE = re.compile(r"^(?:[A-Za-z][\w+.-]*://|git\+)")
 
 
+def _join_continuations(text):
+    """Join "\\" continuation lines (pip-compile writes each --hash on its own line).
+
+    Like pip, a comment line never continues onto the next line, so a trailing backslash
+    in a comment cannot hide the requirement below it.
+    """
+    lines, pending = [], ""
+    for raw in text.splitlines():
+        body = raw.rstrip()
+        is_comment = body.lstrip().startswith("#") or re.search(r"\s#", body.rstrip("\\").rstrip()) is not None
+        if body.endswith("\\") and not is_comment:
+            pending += body[:-1].rstrip() + " "
+            continue
+        lines.append(pending + raw.lstrip() if pending else raw)
+        pending = ""
+    if pending:
+        lines.append(pending)
+    return lines
+
+
 def parse_requirements(text):
     """Pinned versions, plus option lines (-i, --index-url, -e ...), URL lines and direct refs as their own entries."""
     result = {}
-    # Join "\" continuation lines (pip-compile writes each --hash on its own line).
-    text = re.sub(r"[ \t]*\\[ \t]*\r?\n[ \t]*", " ", text)
-    for raw in text.splitlines():
+    for raw in _join_continuations(text):
         line = raw.split(" #", 1)[0].strip()
         if not line or line.startswith("#"):
             continue
