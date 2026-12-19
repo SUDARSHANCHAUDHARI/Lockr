@@ -28,18 +28,14 @@ FILENAMES = {
 # Every parser returns {package name: {version: source}}. "source" is a string made from the
 # resolved URL, integrity hash, registry or checksum when the lockfile has them, else "".
 
-SOURCE_SEP = " | "
-
-
 def _add(result, name, version, source=""):
-    """Record name@version. Every distinct source seen for it is kept, so one changed copy cannot hide."""
+    """Record name@version. Every distinct source seen for it is kept, empty ones too, so one changed copy cannot hide."""
     if not (name and version):
         return
-    versions = result.setdefault(name, {})
-    seen = set(filter(None, versions.get(version, "").split(SOURCE_SEP)))
-    if source:
-        seen.add(source)
-    versions[version] = SOURCE_SEP.join(sorted(seen))
+    sources = result.setdefault(name, {}).setdefault(version, [])
+    if source not in sources:
+        sources.append(source)
+        sources.sort()
 
 
 def _src(info):
@@ -76,25 +72,31 @@ _PNPM_SLASH = re.compile(r"^(@[^/]+/[^/]+|[^/]+)/(\d[^/_(\s]*)")
 def parse_pnpm(text):
     result = {}
     section = None
-    current = None
+    pending = None
+
+    def flush():
+        if pending:
+            _add(result, pending[0], pending[1], pending[2])
+
     for line in text.splitlines():
         if line and not line.startswith(" "):
+            flush()
+            pending = None
             section = line.rstrip(":").strip()
-            current = None
             continue
         if section != "packages":
             continue
         if re.match(r"^  \S", line) and line.rstrip().endswith(":"):
+            flush()
             key = line.strip()[:-1].strip("'\"")
             key = key[1:] if key.startswith("/") else key
             m = _PNPM_AT.match(key) or _PNPM_SLASH.match(key)
-            current = (m.group(1), m.group(2)) if m else None
-            if current:
-                _add(result, current[0], current[1])
+            pending = [m.group(1), m.group(2), ""] if m else None
             continue
         m = re.match(r"^    resolution:\s*(.*)$", line)
-        if m and current:
-            _add(result, current[0], current[1], m.group(1).strip())
+        if m and pending:
+            pending[2] = m.group(1).strip()
+    flush()
     return result
 
 
@@ -191,26 +193,36 @@ def parse_requirements(text):
             egg = re.search(r"[#&]egg=([\w.-]+)", line)
             _add(result, "url " + (egg.group(1) if egg else line.split("#")[0]), line)
             continue
-        line = line.split(";", 1)[0].strip()
+        opts = ""
+        om = re.search(r"\s(--[A-Za-z][\w-]*)", line)
+        if om:
+            opts = line[om.start():].strip()
+            line = line[:om.start()].strip()
+        marker = ""
+        mm = re.search(r"\s;\s*(.*)$", line)  # a marker needs whitespace before ';' (a URL may contain ';')
+        if mm:
+            marker = mm.group(1).strip()
+            line = line[:mm.start()].strip()
+        source = " ".join(filter(None, ["; " + marker if marker else "", opts]))
         m = _DIRECT_REF.match(line)
         if m:
-            _add(result, "url " + normalize_py_name(m.group(1)), m.group(2).strip())
+            _add(result, "url " + normalize_py_name(m.group(1)), m.group(2).strip(), source)
             continue
         m = _NAME.match(line)
         if not m:
-            _add(result, "unparsed " + line, line)
+            _add(result, "unparsed " + line, line, source)
             continue
         name = normalize_py_name(m.group(1))
         rest = line[m.end():].strip()
         exact = re.match(r"^===?\s*([^\s,]+)$", rest)
         if not rest:
-            _add(result, name, "unpinned")
+            _add(result, name, "unpinned", source)
         elif exact:
-            _add(result, name, exact.group(1))
+            _add(result, name, exact.group(1), source)
         elif _SPECIFIER.match(rest):
-            _add(result, name, re.sub(r"\s+", "", rest))
+            _add(result, name, re.sub(r"\s+", "", rest), source)
         else:
-            _add(result, "url " + name, rest)
+            _add(result, "url " + name, rest, source)
     return result
 
 
@@ -297,7 +309,12 @@ def clean(value, keep=""):
 
 def _as_map(packages):
     """Accept {name: set of versions} as well as {name: {version: source}}."""
-    return {n: (v if isinstance(v, dict) else dict.fromkeys(v, "")) for n, v in packages.items()}
+    return {n: (v if isinstance(v, dict) else dict.fromkeys(v, [""])) for n, v in packages.items()}
+
+
+def _sources(value):
+    """Sorted list of distinct sources; accepts a list or a single string."""
+    return sorted(set([value] if isinstance(value, str) else value))
 
 
 def _vkey(v):
@@ -322,9 +339,13 @@ def diff_locks(old, new):
                 out["removed"].append({"name": name, "version": v})
             continue
         for v in sorted(set(o) & set(n)):
-            if o[v] != n[v]:
+            old_s, new_s = _sources(o[v]), _sources(n[v])
+            if old_s != new_s:
                 out["source_changed"].append({
-                    "name": name, "version": v, "old_source": o[v], "new_source": n[v], "risk": "high",
+                    "name": name, "version": v, "old_sources": old_s, "new_sources": new_s,
+                    "removed_sources": [x for x in old_s if x not in new_s],
+                    "added_sources": [x for x in new_s if x not in old_s],
+                    "risk": "high",
                 })
         gone = sorted(set(o) - set(n), key=_vkey)
         came = sorted(set(n) - set(o), key=_vkey)
@@ -372,12 +393,15 @@ def render_text(result, label):
         note = "  (%s)" % clean(e["note"]) if e.get("note") else ""
         return "%s %s%s" % (clean(e["name"]), clean(e["version"]), note)
 
-    def src(e):
-        old = clean(e["old_source"] or "(none)")[:100]
-        new = clean(e["new_source"] or "(none)")[:100]
-        return "%s %s  was: %s  now: %s" % (clean(e["name"]), clean(e["version"]), old, new)
-
-    section("SOURCE CHANGED at the same version (high risk, check this first):", result["source_changed"], src)
+    if result["source_changed"]:
+        lines.append("SOURCE CHANGED at the same version (high risk, check this first):")
+        for e in result["source_changed"]:
+            lines.append("  %s %s" % (clean(e["name"]), clean(e["version"])))
+            for x in e["removed_sources"]:
+                lines.append("    removed: %s" % (clean(x) or "(none)"))
+            for x in e["added_sources"]:
+                lines.append("    added:   %s" % (clean(x) or "(none)"))
+        lines.append("")
     majors_up = [e for e in result["upgraded"] if e["major"]]
     minors_up = [e for e in result["upgraded"] if not e["major"]]
     section("Major upgrades (read the changelog):", majors_up, move)
