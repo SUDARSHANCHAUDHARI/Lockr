@@ -390,6 +390,63 @@ class DetectionGapTests(unittest.TestCase):
         self.assertNotIn("unpinned", {v for vers in r.values() for v in vers})
 
 
+class SourceCompareTests(unittest.TestCase):
+    def changed(self, old, new, parser=None):
+        parse = parser or lockr.parse_requirements
+        return lockr.diff_locks(parse(old), parse(new))["source_changed"]
+
+    def test_marker_with_whitespace_is_compared(self):
+        r = self.changed('a==1.0 ; python_version < "3"\n', 'a==1.0 ; python_version > "3"\n')
+        self.assertEqual(len(r), 1)
+        self.assertEqual(r[0]["added_sources"], ['; python_version > "3"'])
+
+    def test_marker_without_whitespace_is_not_stripped(self):
+        r = lockr.parse_requirements('a==1.0;python_version<"3"\n')
+        self.assertEqual(vs(r), {"a": {'1.0;python_version<"3"'}})
+
+    def test_url_with_semicolon_is_kept_whole(self):
+        r = lockr.parse_requirements("pkg @ https://x.test/p.whl?a=1;b=2\n")
+        self.assertEqual(vs(r), {"url pkg": {"https://x.test/p.whl?a=1;b=2"}})
+
+    def test_hash_option_change_is_reported(self):
+        r = self.changed("a==1.0 --hash=sha256:aaa\n", "a==1.0 --hash=sha256:bbb\n")
+        self.assertEqual(len(r), 1)
+        self.assertEqual(r[0]["removed_sources"], ["--hash=sha256:aaa"])
+
+    def test_adding_a_hash_to_unhashed_requirement_is_reported(self):
+        self.assertEqual(len(self.changed("a==1.0\n", "a==1.0 --hash=sha256:aaa\n")), 1)
+
+    def test_empty_source_is_kept_in_the_list(self):
+        def npm(*resolved):
+            pkgs = {"": {}}
+            for i, res in enumerate(resolved):
+                info = {"version": "1.0.0"}
+                if res:
+                    info["resolved"] = res
+                pkgs["node_modules/" + "x/node_modules/" * i + "d"] = info
+            return json.dumps({"packages": pkgs})
+        self.assertEqual(len(self.changed(npm("", "u"), npm("u", "u"), lockr.parse_npm)), 1)
+
+    def test_source_containing_separator_is_not_confused(self):
+        old = {"a": {"1": ["x | y"]}}
+        new = {"a": {"1": ["x", "y"]}}
+        self.assertEqual(len(lockr.diff_locks(old, new)["source_changed"]), 1)
+
+    def test_same_sources_in_other_order_are_equal(self):
+        old = {"a": {"1": ["x", "y"]}}
+        new = {"a": {"1": ["y", "x"]}}
+        self.assertEqual(lockr.diff_locks(old, new)["summary"]["source_changed"], 0)
+
+    def test_long_sources_are_printed_in_full_and_escaped(self):
+        long_old = "https://r.test/" + "a" * 300
+        long_new = "https://evil.test/" + "b" * 300 + "\x1b[2K"
+        r = lockr.diff_locks({"a": {"1": [long_old]}}, {"a": {"1": [long_new]}})
+        text = lockr.render_text(r, "x")
+        self.assertIn("removed: " + long_old, text)
+        self.assertIn("added:   " + long_new.replace("\x1b", "\\x1b"), text)
+        self.assertNotIn("\x1b", text)
+
+
 class SanitizeTests(unittest.TestCase):
     def test_control_chars_escaped_in_text(self):
         evil = "pkg\x1b[2K\x07"
