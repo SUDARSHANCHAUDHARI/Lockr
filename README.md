@@ -16,7 +16,10 @@ Give it two files, or one file plus a git revision. Lockr works out the format, 
 - Compares two files, or a file against `git show <rev>:<file>`
 - Lists added, removed, upgraded and downgraded packages
 - Flags major bumps, and notes 0.x minor bumps that may break
+- Flags a package whose source or hash changed at the same version (resolved URL, integrity, checksum) as high risk
+- Reports `requirements.txt` option lines (`--index-url`, `-e`, ...) and URL lines as their own entries
 - Handles packages that appear in more than one version
+- Escapes control, bidi and zero-width characters in lockfile text before printing
 - Compares versions as numbers (1.10.0 is newer than 1.9.0) and ranks pre-releases below releases
 - Text output by default, `--json` for scripts
 - Python standard library only
