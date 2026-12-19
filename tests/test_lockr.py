@@ -4,7 +4,8 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -518,6 +519,64 @@ class CliTests(unittest.TestCase):
 
     def test_one_file_without_rev(self):
         self.assertEqual(lockr.main([self.old]), 1)
+
+    def test_json_array_is_a_clear_error(self):
+        bad = os.path.join(self.tmp.name, "package-lock.json")
+        with open(bad, "w") as fh:
+            fh.write("[1, 2]")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = lockr.main([bad, bad])
+        self.assertEqual(code, 1)
+        self.assertIn("top level is not an object", err.getvalue())
+
+    def test_deeply_nested_json_is_a_clear_error(self):
+        bad = os.path.join(self.tmp.name, "deep.json")
+        with open(bad, "w") as fh:
+            fh.write("[" * 200000)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = lockr.main([bad, bad])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.getvalue().count("\n"), 1)
+
+    def test_version_flag(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+            lockr.main(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn(lockr.__version__, out.getvalue())
+
+    def test_broken_pipe_is_quiet(self):
+        class Closed(io.StringIO):
+            def write(self, s):
+                raise BrokenPipeError()
+
+        real = sys.stdout
+        sys.stdout = Closed()
+        try:
+            with mock.patch("os.dup2"):
+                code = lockr.main([self.old, self.new])
+        finally:
+            sys.stdout = real
+        self.assertEqual(code, 0)
+
+
+class ContinuationTests(unittest.TestCase):
+    def test_hash_lines_are_joined(self):
+        text = "requests==2.27.0 \\\n    --hash=sha256:aaa \\\n    --hash=sha256:bbb\nflask==1.1.0\n"
+        pkgs = lockr.parse_requirements(text)
+        self.assertEqual(sorted(pkgs), ["flask", "requests"])
+        self.assertEqual(list(pkgs["requests"]), ["2.27.0"])
+        self.assertIn("--hash=sha256:aaa", pkgs["requests"]["2.27.0"][0])
+
+    def test_hash_change_at_same_version_is_source_change(self):
+        old = lockr.parse_requirements("requests==2.27.0 \\\n    --hash=sha256:aaa\n")
+        new = lockr.parse_requirements("requests==2.27.0 \\\n    --hash=sha256:evil\n")
+        self.assertEqual(len(lockr.diff_locks(old, new)["source_changed"]), 1)
+
+    def test_json_extension_is_npm(self):
+        self.assertEqual(lockr.detect_format("lock.json", "[1]"), "npm")
 
 
 if __name__ == "__main__":

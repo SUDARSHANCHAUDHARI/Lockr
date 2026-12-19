@@ -13,6 +13,8 @@ import unicodedata
 import subprocess
 import sys
 
+__version__ = "1.0.0"
+
 FORMATS = ("npm", "pnpm", "yarn", "cargo", "poetry", "requirements")
 FILENAMES = {
     "package-lock.json": "npm",
@@ -44,6 +46,8 @@ def _src(info):
 
 def parse_npm(text):
     data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("not a package-lock.json (top level is not an object)")
     result = {}
     packages = data.get("packages")
     if isinstance(packages, dict):
@@ -57,7 +61,7 @@ def parse_npm(text):
             _add(result, name, info.get("version"), _src(info))
     else:
         def walk(deps):
-            for name, info in (deps or {}).items():
+            for name, info in (deps if isinstance(deps, dict) else {}).items():
                 if isinstance(info, dict):
                     _add(result, name, info.get("version"), _src(info))
                     walk(info.get("dependencies"))
@@ -181,6 +185,8 @@ _URL_LINE = re.compile(r"^(?:[A-Za-z][\w+.-]*://|git\+)")
 def parse_requirements(text):
     """Pinned versions, plus option lines (-i, --index-url, -e ...), URL lines and direct refs as their own entries."""
     result = {}
+    # Join "\" continuation lines (pip-compile writes each --hash on its own line).
+    text = re.sub(r"[ \t]*\\[ \t]*\r?\n[ \t]*", " ", text)
     for raw in text.splitlines():
         line = raw.split(" #", 1)[0].strip()
         if not line or line.startswith("#"):
@@ -242,6 +248,8 @@ def detect_format(name, text):
         return FILENAMES[base]
     if base.endswith(".txt") or base.startswith("requirements"):
         return "requirements"
+    if base.endswith(".json"):
+        return "npm"
     head = text.lstrip()[:600]
     if head.startswith("{"):
         return "npm"
@@ -443,6 +451,7 @@ def parse_args(argv):
     p.add_argument("--repo", default=".", help="git repository for --rev (default: current directory)")
     p.add_argument("--format", choices=FORMATS, help="force the lockfile format")
     p.add_argument("--json", action="store_true", help="JSON output")
+    p.add_argument("--version", action="version", version="lockr " + __version__)
     return p.parse_args(argv)
 
 
@@ -471,18 +480,36 @@ def main(argv=None):
         name, old_text, new_text, label = load_sources(args)
         fmt = args.format or detect_format(name, new_text or old_text)
         parser = PARSERS[fmt]
-        result = diff_locks(parser(old_text), parser(new_text))
+        try:
+            result = diff_locks(parser(old_text), parser(new_text))
+        except ValueError:
+            raise
+        except Exception as exc:  # a malformed file must give one clear line, never a traceback
+            raise ValueError("cannot read this as a %s lockfile (%s)" % (fmt, type(exc).__name__))
     except (OSError, RuntimeError, ValueError) as exc:
         print("lockr: %s" % exc, file=sys.stderr)
         return 1
     if args.json:
         result["format"] = fmt
         result["compared"] = label
-        print(json.dumps(result, indent=2))
+        out = json.dumps(result, indent=2) + "\n"
     else:
-        print(render_text(result, "%s [%s]" % (label, fmt)), end="")
+        out = render_text(result, "%s [%s]" % (label, fmt))
+    try:
+        sys.stdout.write(out)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader (head, less) went away. Stop quietly and keep Python from complaining at exit.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("lockr: interrupted", file=sys.stderr)
+        sys.exit(130)

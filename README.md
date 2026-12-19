@@ -57,6 +57,12 @@ Added:
 
 The format comes from the file name, or from the content when the name does not help. Force it with `--format npm|pnpm|yarn|cargo|poetry|requirements`.
 
+`python3 lockr.py --version` prints the version. The script is executable, so `./lockr.py ...` works too.
+
+Exit codes: `0` on success (also when nothing changed), `1` on an error such as a missing file, bad JSON or a failed `git show`, `2` for bad arguments, `130` after Ctrl-C. Errors are one line on stderr.
+
+Limits: `requirements.txt` is read for pinned versions and specifiers, not resolved. A 60,000 package `package-lock.json` (7 MB) takes about half a second.
+
 Run the tests:
 
 ```bash
