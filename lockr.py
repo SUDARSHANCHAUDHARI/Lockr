@@ -28,9 +28,18 @@ FILENAMES = {
 # Every parser returns {package name: {version: source}}. "source" is a string made from the
 # resolved URL, integrity hash, registry or checksum when the lockfile has them, else "".
 
+SOURCE_SEP = " | "
+
+
 def _add(result, name, version, source=""):
-    if name and version:
-        result.setdefault(name, {})[version] = source or ""
+    """Record name@version. Every distinct source seen for it is kept, so one changed copy cannot hide."""
+    if not (name and version):
+        return
+    versions = result.setdefault(name, {})
+    seen = set(filter(None, versions.get(version, "").split(SOURCE_SEP)))
+    if source:
+        seen.add(source)
+    versions[version] = SOURCE_SEP.join(sorted(seen))
 
 
 def _src(info):
@@ -85,7 +94,7 @@ def parse_pnpm(text):
             continue
         m = re.match(r"^    resolution:\s*(.*)$", line)
         if m and current:
-            result[current[0]][current[1]] = m.group(1).strip()
+            _add(result, current[0], current[1], m.group(1).strip())
     return result
 
 
@@ -117,7 +126,7 @@ def parse_yarn(text):
         if m:
             cur["version"] = m.group(1)
             continue
-        m = re.match(r'^\s+(resolved|integrity|checksum):?\s+"?(.+?)"?\s*$', line)
+        m = re.match(r'^\s+(resolved|integrity|checksum|resolution):?\s+"?(.+?)"?\s*$', line)
         if m:
             cur["src"].append(m.group(2))
     flush()
@@ -160,13 +169,15 @@ def normalize_py_name(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-_REQ = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(==|===|~=|>=|<=|>|<|!=)?\s*([^\s;,#]*)")
+_NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*")
+_DIRECT_REF = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*@\s*(\S.*)$")
+_SPECIFIER = re.compile(r"^(?:(?:~=|===|==|!=|<=|>=|<|>)\s*[\w.*+!-]+\s*,?\s*)+$")
 _OPTION = re.compile(r"^(--?[A-Za-z][\w-]*)(?:[=\s]+(.*))?$")
 _URL_LINE = re.compile(r"^(?:[A-Za-z][\w+.-]*://|git\+)")
 
 
 def parse_requirements(text):
-    """Pinned versions, plus option lines (-i, --index-url, -e ...) and URL lines as their own entries."""
+    """Pinned versions, plus option lines (-i, --index-url, -e ...), URL lines and direct refs as their own entries."""
     result = {}
     for raw in text.splitlines():
         line = raw.split(" #", 1)[0].strip()
@@ -180,21 +191,26 @@ def parse_requirements(text):
             egg = re.search(r"[#&]egg=([\w.-]+)", line)
             _add(result, "url " + (egg.group(1) if egg else line.split("#")[0]), line)
             continue
-        if " @ " in line:
-            name, url = line.split(" @ ", 1)
-            _add(result, "url " + normalize_py_name(name.strip().split("[")[0]), url.strip())
+        line = line.split(";", 1)[0].strip()
+        m = _DIRECT_REF.match(line)
+        if m:
+            _add(result, "url " + normalize_py_name(m.group(1)), m.group(2).strip())
             continue
-        m = _REQ.match(line)
+        m = _NAME.match(line)
         if not m:
+            _add(result, "unparsed " + line, line)
             continue
-        name, op, version = m.groups()
-        name = normalize_py_name(name)
-        if op in ("==", "==="):
-            _add(result, name, version)
-        elif op and version:
-            _add(result, name, op + version)
-        else:
+        name = normalize_py_name(m.group(1))
+        rest = line[m.end():].strip()
+        exact = re.match(r"^===?\s*([^\s,]+)$", rest)
+        if not rest:
             _add(result, name, "unpinned")
+        elif exact:
+            _add(result, name, exact.group(1))
+        elif _SPECIFIER.match(rest):
+            _add(result, name, re.sub(r"\s+", "", rest))
+        else:
+            _add(result, "url " + name, rest)
     return result
 
 

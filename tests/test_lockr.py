@@ -343,6 +343,53 @@ class SourceChangeTests(unittest.TestCase):
         self.assertEqual(len(r["changed"]), 1)
 
 
+class DetectionGapTests(unittest.TestCase):
+    def npm_two_copies(self, second_source):
+        return json.dumps({"packages": {
+            "": {},
+            "node_modules/dup": {"version": "1.0.0", "resolved": "https://r.test/dup.tgz", "integrity": "sha512-a"},
+            "node_modules/x/node_modules/dup": {"version": "1.0.0", "resolved": second_source, "integrity": "sha512-a"},
+        }})
+
+    def test_npm_duplicate_path_change_is_not_hidden(self):
+        old = lockr.parse_npm(self.npm_two_copies("https://r.test/dup.tgz"))
+        new = lockr.parse_npm(self.npm_two_copies("https://evil.test/dup.tgz"))
+        r = lockr.diff_locks(old, new)
+        self.assertEqual(len(r["source_changed"]), 1)
+
+    def test_npm_duplicate_path_order_does_not_matter(self):
+        a = json.dumps({"packages": {
+            "node_modules/d": {"version": "1.0.0", "resolved": "a"},
+            "node_modules/x/node_modules/d": {"version": "1.0.0", "resolved": "b"}}})
+        b = json.dumps({"packages": {
+            "node_modules/x/node_modules/d": {"version": "1.0.0", "resolved": "b"},
+            "node_modules/d": {"version": "1.0.0", "resolved": "a"}}})
+        self.assertEqual(lockr.diff_locks(lockr.parse_npm(a), lockr.parse_npm(b))["summary"]["source_changed"], 0)
+
+    def test_yarn_berry_resolution_and_checksum_change(self):
+        old = '__metadata:\n  version: 6\n\n"a@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "a@npm:1.0.0"\n  checksum: 10c0/aaa\n'
+        for new in (old.replace('"a@npm:1.0.0"', '"a@https://evil.test/a.tgz"'), old.replace("aaa", "bbb")):
+            r = lockr.diff_locks(lockr.parse_yarn(old), lockr.parse_yarn(new))
+            self.assertEqual(len(r["source_changed"]), 1)
+
+    def test_pep508_direct_ref_without_spaces(self):
+        r = lockr.parse_requirements("pkg[extra]@https://x.test/p.whl\nother @ https://x.test/o.whl\n")
+        self.assertEqual(vs(r), {"url pkg": {"https://x.test/p.whl"}, "url other": {"https://x.test/o.whl"}})
+
+    def test_pep508_direct_ref_change_is_reported(self):
+        r = lockr.diff_locks(
+            lockr.parse_requirements("pkg@https://a.test/p.whl\n"),
+            lockr.parse_requirements("pkg@https://evil.test/p.whl\n"),
+        )
+        self.assertEqual(len(r["changed"]), 1)
+
+    def test_leftover_text_is_never_unpinned(self):
+        r = vs(lockr.parse_requirements("weird ~~ junk\nok>=1.0, <2\n"))
+        self.assertEqual(r["url weird"], {"~~ junk"})
+        self.assertEqual(r["ok"], {">=1.0,<2"})
+        self.assertNotIn("unpinned", {v for vers in r.values() for v in vers})
+
+
 class SanitizeTests(unittest.TestCase):
     def test_control_chars_escaped_in_text(self):
         evil = "pkg\x1b[2K\x07"
